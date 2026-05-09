@@ -89,6 +89,13 @@ namespace console {
     //
 
 #if !defined(_WIN32)
+    static void set_bracketed_paste_mode(bool enabled) {
+        if (tty != nullptr) {
+            fputs(enabled ? "\033[?2004h" : "\033[?2004l", tty);
+            fflush(tty);
+        }
+    }
+
     static void restore_console_mode() {
         if (raw_mode_active) {
             tcsetattr(STDIN_FILENO, TCSANOW, &initial_state);
@@ -164,6 +171,7 @@ namespace console {
             tty = fopen("/dev/tty", "w+");
             if (tty != nullptr) {
                 out = tty;
+                set_bracketed_paste_mode(true);
             }
         }
 
@@ -179,6 +187,7 @@ namespace console {
         // Restore settings on POSIX systems
         if (!simple_io) {
             restore_console_mode();
+            set_bracketed_paste_mode(false);
             if (tty != nullptr) {
                 out = stdout;
                 fclose(tty);
@@ -481,6 +490,47 @@ namespace console {
     static void move_word_right(size_t & char_pos, size_t & byte_pos, const std::vector<int> & widths, const std::string & line);
     static void move_to_line_start(size_t & char_pos, size_t & byte_pos, const std::vector<int> & widths);
     static void move_to_line_end(size_t & char_pos, size_t & byte_pos, const std::vector<int> & widths, const std::string & line);
+
+    static void insert_codepoint(char32_t ch, std::string & line, std::vector<int> & widths, size_t & char_pos, size_t & byte_pos) {
+        std::string new_char_str;
+        append_utf8(ch, new_char_str);
+        int w = estimateWidth(ch);
+
+        if (char_pos == widths.size()) {
+            line += new_char_str;
+            int real_w = put_codepoint(new_char_str.c_str(), new_char_str.length(), w);
+            if (real_w < 0) {
+                real_w = 0;
+            }
+            widths.push_back(real_w);
+            byte_pos += new_char_str.length();
+            char_pos++;
+            return;
+        }
+
+        line.insert(byte_pos, new_char_str);
+
+        int real_w = put_codepoint(new_char_str.c_str(), new_char_str.length(), w);
+        if (real_w < 0) {
+            real_w = 0;
+        }
+
+        widths.insert(widths.begin() + char_pos, real_w);
+
+        size_t p = byte_pos + new_char_str.length();
+        int tail_width = 0;
+        for (size_t i = char_pos + 1; i < widths.size(); ++i) {
+            size_t next_p = next_utf8_char_pos(line, p);
+            put_codepoint(line.c_str() + p, next_p - p, widths[i]);
+            tail_width += widths[i];
+            p = next_p;
+        }
+
+        move_cursor(-tail_width);
+
+        byte_pos += new_char_str.length();
+        char_pos++;
+    }
 
     static void delete_at_cursor(std::string & line, std::vector<int> & widths, size_t & char_pos, size_t & byte_pos) {
         if (char_pos >= widths.size()) {
@@ -821,6 +871,61 @@ namespace console {
                     set_line_contents(new_line, line, widths, char_pos, byte_pos);
                 }
             };
+            bool input_was_paste = false;
+            auto insert_paste_char = [&](char32_t ch) {
+                if (ch == '\r') {
+                    ch = '\n';
+                }
+                insert_codepoint(ch, line, widths, char_pos, byte_pos);
+            };
+            auto insert_paste_sequence = [&](char32_t code, const std::string & params) {
+                insert_paste_char('\033');
+                insert_paste_char('[');
+                for (char ch : params) {
+                    insert_paste_char(ch);
+                }
+                if (code != (char32_t) WEOF) {
+                    insert_paste_char(code);
+                }
+            };
+            auto read_bracketed_paste = [&]() {
+                while (true) {
+                    char32_t paste_char = getchar32();
+                    if (paste_char == (char32_t) WEOF || paste_char == 0x04 /* Ctrl+D */) {
+                        end_of_stream = true;
+                        last_readline_eof = true;
+                        return;
+                    }
+                    if (paste_char != '\033') {
+                        insert_paste_char(paste_char);
+                        continue;
+                    }
+
+                    char32_t code = getchar32();
+                    if (code != '[') {
+                        insert_paste_char('\033');
+                        if (code != (char32_t) WEOF) {
+                            insert_paste_char(code);
+                        }
+                        continue;
+                    }
+
+                    std::string params;
+                    while (true) {
+                        code = getchar32();
+                        if ((code >= 'A' && code <= 'Z') || (code >= 'a' && code <= 'z') || code == '~' || code == (char32_t) WEOF) {
+                            break;
+                        }
+                        params.push_back(static_cast<char>(code));
+                    }
+
+                    if (code == '~' && params == "201") {
+                        return;
+                    }
+
+                    insert_paste_sequence(code, params);
+                }
+            };
 
             fflush(out); // Ensure all output is displayed before waiting for input
             input_char = getchar32();
@@ -911,7 +1016,13 @@ namespace console {
                         }
 
                         if (code == '~') {
-                            if (digits == "1" || digits == "7") { // home
+                            if (digits == "200") { // bracketed paste start
+                                input_was_paste = true;
+                                read_bracketed_paste();
+                                if (end_of_stream) {
+                                    break;
+                                }
+                            } else if (digits == "1" || digits == "7") { // home
                                 move_to_line_start(char_pos, byte_pos, widths);
                             } else if (digits == "4" || digits == "8") { // end
                                 move_to_line_end(char_pos, byte_pos, widths, line);
@@ -993,45 +1104,10 @@ namespace console {
                 }
             } else {
                 // insert character
-                std::string new_char_str;
-                append_utf8(input_char, new_char_str);
-                int w = estimateWidth(input_char);
-
-                if (char_pos == widths.size()) {
-                    // insert at the end
-                    line += new_char_str;
-                    int real_w = put_codepoint(new_char_str.c_str(), new_char_str.length(), w);
-                    if (real_w < 0) real_w = 0;
-                    widths.push_back(real_w);
-                    byte_pos += new_char_str.length();
-                    char_pos++;
-                } else {
-                    // insert in middle
-                    line.insert(byte_pos, new_char_str);
-
-                    int real_w = put_codepoint(new_char_str.c_str(), new_char_str.length(), w);
-                    if (real_w < 0) real_w = 0;
-
-                    widths.insert(widths.begin() + char_pos, real_w);
-
-                    // print the tail
-                    size_t p = byte_pos + new_char_str.length();
-                    int tail_width = 0;
-                    for (size_t i = char_pos + 1; i < widths.size(); ++i) {
-                        size_t next_p = next_utf8_char_pos(line, p);
-                        put_codepoint(line.c_str() + p, next_p - p, widths[i]);
-                        tail_width += widths[i];
-                        p = next_p;
-                    }
-
-                    move_cursor(-tail_width);
-
-                    byte_pos += new_char_str.length();
-                    char_pos++;
-                }
+                insert_codepoint(input_char, line, widths, char_pos, byte_pos);
             }
 
-            if (!line.empty() && (line.back() == '\\' || line.back() == '/')) {
+            if (!input_was_paste && !line.empty() && (line.back() == '\\' || line.back() == '/')) {
                 replace_last(line.back());
                 is_special_char = true;
             }
