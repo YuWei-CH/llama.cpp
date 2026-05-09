@@ -79,6 +79,7 @@ namespace console {
 #else
     static FILE*        tty              = nullptr;
     static termios      initial_state;
+    static bool         raw_mode_active  = false;
 #endif
 
     static completion_callback completion_cb = nullptr;
@@ -86,6 +87,29 @@ namespace console {
     //
     // Init and cleanup
     //
+
+#if !defined(_WIN32)
+    static void restore_console_mode() {
+        if (raw_mode_active) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &initial_state);
+            raw_mode_active = false;
+        }
+    }
+
+    static void enable_raw_mode() {
+        if (raw_mode_active) {
+            return;
+        }
+
+        struct termios new_termios = initial_state;
+        new_termios.c_lflag &= ~(ICANON | ECHO);
+        new_termios.c_cc[VMIN] = 1;
+        new_termios.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &new_termios) == 0) {
+            raw_mode_active = true;
+        }
+    }
+#endif
 
     void init(bool use_simple_io, bool use_advanced_display) {
         advanced_display = use_advanced_display;
@@ -131,14 +155,12 @@ namespace console {
 #else
         // POSIX-specific console initialization
         if (!simple_io) {
-            struct termios new_termios;
-            tcgetattr(STDIN_FILENO, &initial_state);
-            new_termios = initial_state;
-            new_termios.c_lflag &= ~(ICANON | ECHO);
-            new_termios.c_cc[VMIN] = 1;
-            new_termios.c_cc[VTIME] = 0;
-            tcsetattr(STDIN_FILENO, TCSANOW, &new_termios);
+            if (tcgetattr(STDIN_FILENO, &initial_state) != 0) {
+                simple_io = true;
+            }
+        }
 
+        if (!simple_io) {
             tty = fopen("/dev/tty", "w+");
             if (tty != nullptr) {
                 out = tty;
@@ -156,12 +178,12 @@ namespace console {
 #if !defined(_WIN32)
         // Restore settings on POSIX systems
         if (!simple_io) {
+            restore_console_mode();
             if (tty != nullptr) {
                 out = stdout;
                 fclose(tty);
                 tty = nullptr;
             }
-            tcsetattr(STDIN_FILENO, TCSANOW, &initial_state);
         }
 #endif
     }
@@ -289,6 +311,12 @@ namespace console {
         (void)codepoint;
         return 1;
 #else
+        if (codepoint == '\t') {
+            return 4;
+        }
+        if (codepoint < 0x20 || codepoint == 0x7f) {
+            return 0;
+        }
         return wcwidth(codepoint);
 #endif
     }
@@ -754,6 +782,10 @@ namespace console {
     static bool readline_advanced(std::string & line, bool multiline_input) {
         last_readline_eof = false;
 
+#if !defined(_WIN32)
+        enable_raw_mode();
+#endif
+
         if (out != stdout) {
             fflush(stdout);
         }
@@ -1044,6 +1076,9 @@ namespace console {
         }
 
         fflush(out);
+#if !defined(_WIN32)
+        restore_console_mode();
+#endif
         return has_more;
     }
 
